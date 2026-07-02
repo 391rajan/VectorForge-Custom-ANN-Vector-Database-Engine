@@ -1,0 +1,58 @@
+spring:
+  application:
+    name: vectorforge-api
+
+  # Disable default Spring Boot actuator health endpoint to avoid
+  # confusion with our custom /health controller endpoint.
+  # Our /health provides domain-specific status (UP/STARTING/DEGRADED)
+  # including WAL replay state — the actuator one doesn't know about that.
+  management:
+    endpoints:
+      web:
+        exposure:
+          exclude: "health,info"
+
+# ============================================================
+# VectorForge Index Configuration
+# These values are read by VectorIndexProperties and used to
+# construct the VectorIndexConfig when the Spring bean is created.
+# ============================================================
+vectorforge:
+  index:
+    # ASSUMPTION: dimensionality must be set explicitly by the operator.
+    # Common values: 384 (MiniLM), 768 (BERT), 1536 (OpenAI Ada-002).
+    # There is no safe default — using the wrong dimension silently corrupts searches.
+    dimensions: 768
+
+    # HNSW graph parameters (see VectorIndexConfig javadoc for explanations)
+    m: 16
+    mMax: 16
+    mMax0: 32
+    efConstruction: 200
+    efSearch: 50
+    overSampleFactor: 3
+
+    # Storage path for WAL + snapshots. Null/empty = in-memory only (data lost on restart).
+    # For production, set this to a persistent volume path.
+    storagePath: ""
+
+# ============================================================
+# Server configuration
+# ============================================================
+server:
+  port: 8080
+
+# ============================================================
+# gRPC server (managed by grpc-spring-boot-starter)
+# ============================================================
+grpc:
+  server:
+    port: 9090
+
+# ============================================================
+# Logging
+# ============================================================
+logging:
+  level:
+    com.vectorforge: DEBUG
+    root: INFO

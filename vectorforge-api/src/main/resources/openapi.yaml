@@ -1,0 +1,589 @@
+openapi: 3.0.3
+
+# ============================================================
+# VectorForge REST API — OpenAPI 3.0 Specification
+# Naming convention: camelCase for all JSON field names.
+# Why camelCase? Spring Boot's Jackson defaults to camelCase,
+# gRPC Java stubs default to camelCase, and JS/TS clients
+# expect it natively. Choosing explicitly here prevents silent
+# drift when teams configure serializers inconsistently.
+# ============================================================
+
+info:
+  title: VectorForge Vector Database API
+  description: |
+    REST API for the VectorForge HNSW-based vector similarity search engine.
+    
+    ## Conventions
+    - All JSON field names use **camelCase** consistently.
+    - All error responses use the `ApiError` envelope shape.
+    - Scores are cosine **similarity** (0.0–1.0, higher = more similar).
+    - Vector dimensionality is fixed at index creation time; mismatches → 400.
+  version: 0.1.0
+  contact:
+    name: VectorForge Team
+
+servers:
+  - url: http://localhost:8080
+    description: Local development server
+
+# ============================================================
+# PATH DEFINITIONS
+# ============================================================
+paths:
+
+  # ----------------------------------------------------------
+  # POST /vectors — Insert a vector
+  # ----------------------------------------------------------
+  /vectors:
+    post:
+      operationId: insertVector
+      summary: Insert a vector into the index
+      description: |
+        Inserts an embedding vector with an associated ID and optional metadata.
+        
+        **Validation applied before calling the core engine:**
+        - `id` must be non-null and non-empty
+        - `embedding` length must match the index's configured dimensionality
+        - `embedding` must not contain NaN or Infinity values
+        
+        If a vector with the same `id` already exists, the HNSW implementation
+        rejects the duplicate (throws `IllegalArgumentException` → 409 Conflict).
+      tags: [Vectors]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InsertRequest'
+            example:
+              id: "vec-001"
+              embedding: [0.1, 0.2, 0.3, 0.4]
+              metadata:
+                source: "openai"
+                docId: "doc-42"
+      responses:
+        '201':
+          description: Vector inserted successfully
+          # Why 201 and not 200?
+          # 201 Created is semantically correct: a new resource was created.
+          # 200 would imply we retrieved or updated something. 204 (No Content)
+          # is also tempting but gives no confirmation to the client about what
+          # was created — 201 lets us return a Location header in the future.
+          headers:
+            Location:
+              description: URI of the created vector resource
+              schema:
+                type: string
+                example: /vectors/vec-001
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InsertResponse'
+        '400':
+          description: |
+            Bad request. Possible causes:
+            - `id` is null or empty
+            - `embedding` contains NaN or Infinity values
+            - `embedding` length does not match the index's configured dimensionality
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                status: 400
+                error: "BAD_REQUEST"
+                message: "Embedding dimension mismatch: expected 768, got 512"
+                path: "/vectors"
+        '409':
+          description: A vector with this ID already exists in the index
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                status: 409
+                error: "CONFLICT"
+                message: "Vector with id 'vec-001' already exists"
+                path: "/vectors"
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  # ----------------------------------------------------------
+  # DELETE /vectors/{id} — Remove a vector
+  # ----------------------------------------------------------
+  /vectors/{id}:
+    delete:
+      operationId: deleteVector
+      summary: Delete a vector from the index
+      description: |
+        Tombstones the vector with the given ID. The vector is excluded from
+        future search results but remains in the graph for connectivity until
+        the next compaction snapshot.
+        
+        Why soft delete? HNSW graph connectivity depends on existing nodes —
+        hard-deleting a node immediately would break graph paths that route
+        through it. Tombstoning preserves graph integrity; compaction cleans
+        up during offline maintenance.
+      tags: [Vectors]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The unique identifier of the vector to delete
+          schema:
+            type: string
+            minLength: 1
+          example: "vec-001"
+      responses:
+        '204':
+          description: |
+            Vector deleted successfully. 
+            Why 204 and not 200? The delete operation returns no meaningful body —
+            the vector is gone. 204 No Content is the standard idiom for successful
+            deletes with no response body.
+        '400':
+          description: ID parameter is null or empty
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: No vector found with the given ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                status: 404
+                error: "NOT_FOUND"
+                message: "Vector with id 'vec-999' not found"
+                path: "/vectors/vec-999"
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  # ----------------------------------------------------------
+  # POST /search — k-NN search
+  # ----------------------------------------------------------
+  /search:
+    post:
+      operationId: searchVectors
+      summary: Find the k nearest neighbors of a query vector
+      description: |
+        Performs approximate nearest-neighbor search using the HNSW index.
+        
+        **Why POST and not GET?**  
+        The query embedding is a float array that can be thousands of elements long
+        (e.g., 1536 floats for OpenAI Ada). Encoding that in a GET query string would
+        exceed URL length limits (typically 2048–8192 characters), cause caching
+        confusion, and make the `filters` object impossible to encode cleanly.
+        POST with a JSON body is the industry standard for vector search APIs
+        (Pinecone, Weaviate, Qdrant all use POST /query or POST /search).
+        
+        **Scores** are cosine similarity (0.0–1.0, higher = more similar).
+        The engine internally uses cosine distance; the conversion `score = 1 - distance`
+        happens in `SearchResult` before results reach this layer.
+      tags: [Search]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SearchRequest'
+            example:
+              embedding: [0.1, 0.2, 0.3, 0.4]
+              k: 10
+              filters:
+                source: "openai"
+              overSampleFactor: 5
+      responses:
+        '200':
+          description: Search completed successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchResponse'
+        '400':
+          description: |
+            Bad request. Possible causes:
+            - `embedding` contains NaN or Infinity values
+            - `embedding` dimension does not match the configured index dimensionality
+            - `k` is less than 1
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                status: 400
+                error: "BAD_REQUEST"
+                message: "k must be at least 1, got: 0"
+                path: "/search"
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  # ----------------------------------------------------------
+  # GET /health — Liveness / readiness probe
+  # ----------------------------------------------------------
+  /health:
+    get:
+      operationId: healthCheck
+      summary: Liveness and readiness check
+      description: |
+        Returns the current operational status of the service.
+        
+        **Why keep this separate from /stats?**  
+        Kubernetes liveness/readiness probes call `/health` every few seconds.
+        It must be near-instantaneous and return the minimum data needed for
+        routing decisions. `/stats` may compute memory estimates — too slow
+        and too data-rich for a probe endpoint.
+        
+        **Status values:**
+        - `UP` — fully operational, serving requests
+        - `STARTING` — WAL replay in progress; inserts/searches return 503
+        - `DEGRADED` — operational but in a reduced-capacity mode (future use)
+      tags: [Operations]
+      responses:
+        '200':
+          description: Service is healthy and operational
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+              example:
+                status: "UP"
+                version: "0.1.0"
+                uptimeSeconds: 3600
+        '503':
+          description: Service is starting up (WAL replay in progress) or unhealthy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+              example:
+                status: "STARTING"
+                version: "0.1.0"
+                uptimeSeconds: 12
+
+  # ----------------------------------------------------------
+  # GET /stats — Index statistics
+  # ----------------------------------------------------------
+  /stats:
+    get:
+      operationId: getStats
+      summary: Return index statistics
+      description: |
+        Returns operational metrics for the running index.
+        
+        `memoryEstimateBytes` is an **estimate** — the engine tracks the number of
+        live vectors and multiplies by the per-vector cost (dimensionality × 4 bytes
+        for floats + graph overhead). It does NOT use `Runtime.getRuntime().freeMemory()`
+        because that number is JVM-global and meaningless for per-index accounting.
+        Flag: this is an assumption — the actual memory estimation method depends
+        on what the core engine exposes. Currently VectorIndex only exposes `size()`.
+        The estimate here is computed in the API layer as: `size × dimensions × 4 bytes + overhead`.
+      tags: [Operations]
+      responses:
+        '200':
+          description: Statistics retrieved successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatsResponse'
+              example:
+                vectorCount: 10000
+                layerCount: 4
+                memoryEstimateBytes: 31457280
+                indexDimensions: 768
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+# ============================================================
+# REUSABLE COMPONENTS
+# ============================================================
+components:
+
+  # ---- Reusable Responses ----
+  responses:
+    ServiceUnavailable:
+      description: |
+        Service is unavailable. This occurs when the WAL replay has not
+        completed — the index is starting up and not yet ready to serve requests.
+      headers:
+        Retry-After:
+          description: Suggested number of seconds to wait before retrying
+          schema:
+            type: integer
+            example: 10
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          example:
+            status: 503
+            error: "SERVICE_UNAVAILABLE"
+            message: "Index is replaying WAL, not ready yet. Retry after 10 seconds."
+            path: "/vectors"
+
+  # ---- Schemas ----
+  schemas:
+
+    # ----------------------------------------------------------
+    # Request schemas
+    # ----------------------------------------------------------
+
+    InsertRequest:
+      type: object
+      description: Request body for inserting a vector
+      required:
+        - id
+        - embedding
+      properties:
+        id:
+          type: string
+          minLength: 1
+          description: |
+            Unique identifier for this vector. Must be non-null and non-empty.
+            IDs are case-sensitive. Re-inserting an existing ID returns 409.
+          example: "vec-001"
+        embedding:
+          type: array
+          items:
+            type: number
+            format: float
+          minItems: 1
+          description: |
+            The embedding vector. Length MUST match the index's configured
+            dimensionality (set at startup). NaN or Infinity values are rejected.
+          example: [0.1, 0.2, 0.3, 0.4]
+        metadata:
+          type: object
+          additionalProperties: true
+          nullable: true
+          description: |
+            Arbitrary key-value metadata associated with this vector.
+            Used for post-search filtering. Values must be JSON-serializable.
+            Null and absent are both treated as empty metadata.
+          example:
+            source: "openai"
+            docId: "doc-42"
+            tags: ["ml", "embeddings"]
+
+    SearchRequest:
+      type: object
+      description: Request body for k-nearest-neighbor search
+      required:
+        - embedding
+        - k
+      properties:
+        embedding:
+          type: array
+          items:
+            type: number
+            format: float
+          minItems: 1
+          description: |
+            The query embedding vector. Must match the index's configured
+            dimensionality. NaN or Infinity values are rejected.
+          example: [0.15, 0.25, 0.35, 0.45]
+        k:
+          type: integer
+          minimum: 1
+          description: |
+            Number of nearest neighbors to return. The response may contain
+            fewer than k results if the index has fewer than k matching vectors.
+          example: 10
+        filters:
+          type: object
+          additionalProperties: true
+          nullable: true
+          description: |
+            Optional metadata equality filters. Each key-value pair is an equality
+            match against the vector's metadata. Absent or null means no filtering.
+            Example: `{"source": "openai"}` returns only vectors where
+            `metadata.source == "openai"`.
+          example:
+            source: "openai"
+        overSampleFactor:
+          type: integer
+          minimum: 1
+          nullable: true
+          description: |
+            Optional per-query over-sample factor for filtered searches.
+            When filters are very selective, the engine retrieves `k × overSampleFactor`
+            candidates before applying the filter. If omitted, the index-level
+            default (configured at startup, default=3) is used.
+            Maps directly to `VectorIndex.search(queryVector, k, filters, overSampleFactor)`.
+          example: 5
+
+    # ----------------------------------------------------------
+    # Response schemas
+    # ----------------------------------------------------------
+
+    InsertResponse:
+      type: object
+      description: Confirmation of a successful vector insert
+      properties:
+        id:
+          type: string
+          description: The ID of the inserted vector (echoed back for confirmation)
+          example: "vec-001"
+        message:
+          type: string
+          description: Human-readable confirmation message
+          example: "Vector inserted successfully"
+
+    SearchResponse:
+      type: object
+      description: Results of a k-nearest-neighbor search
+      properties:
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/SearchResultItem'
+          description: |
+            Ordered list of nearest neighbors. Sorted by similarity score
+            descending (highest similarity first). May contain fewer than k items
+            if the index has fewer matching vectors.
+        queryTimeMs:
+          type: number
+          format: double
+          description: Time taken to execute the search, in milliseconds
+          example: 3.42
+        totalResults:
+          type: integer
+          description: Number of results returned (convenience field = results.length)
+          example: 10
+
+    SearchResultItem:
+      type: object
+      description: A single search result — one matching vector with its score
+      properties:
+        id:
+          type: string
+          description: Unique identifier of the matching vector
+          example: "vec-042"
+        score:
+          type: number
+          format: float
+          description: |
+            Cosine similarity score. Range: 0.0 (orthogonal) to 1.0 (identical).
+            Higher is more similar. This is similarity, NOT distance.
+            Computed by the core engine as: `score = 1.0 - cosineDistance`.
+          example: 0.9872
+        metadata:
+          type: object
+          additionalProperties: true
+          description: Metadata associated with this vector at insert time
+          example:
+            source: "openai"
+            docId: "doc-42"
+
+    HealthResponse:
+      type: object
+      description: Service health status
+      properties:
+        status:
+          type: string
+          enum: [UP, STARTING, DEGRADED]
+          description: |
+            Current operational status.
+            - UP: Fully operational
+            - STARTING: WAL replay in progress; requests return 503
+            - DEGRADED: Partially operational (reserved for future use)
+          example: "UP"
+        version:
+          type: string
+          description: Application version
+          example: "0.1.0"
+        uptimeSeconds:
+          type: integer
+          description: Seconds since the service started
+          example: 3600
+
+    StatsResponse:
+      type: object
+      description: Index operational statistics
+      properties:
+        vectorCount:
+          type: integer
+          description: |
+            Number of live (non-deleted) vectors in the index.
+            Sourced from `VectorIndex.size()`.
+          example: 10000
+        layerCount:
+          type: integer
+          description: |
+            Number of HNSW graph layers currently in use.
+            ASSUMPTION: The VectorIndex interface does not currently expose
+            layerCount. This will be populated from the HNSW implementation
+            via a cast or a future interface extension. Current fallback: -1.
+          example: 4
+        memoryEstimateBytes:
+          type: integer
+          format: int64
+          description: |
+            Estimated memory consumption of the index in bytes.
+            Computed in the API layer as: vectorCount × dimensions × 4 (float bytes) + graph overhead.
+            ASSUMPTION: Exact formula depends on the implementation. This is a
+            lower-bound estimate; actual JVM heap usage will be higher.
+          example: 31457280
+        indexDimensions:
+          type: integer
+          description: The fixed dimensionality configured for this index instance
+          example: 768
+
+    # ----------------------------------------------------------
+    # Error envelope — EVERY error response uses this shape
+    # ----------------------------------------------------------
+    ApiError:
+      type: object
+      description: |
+        Uniform error response envelope. Every non-2xx response from this API
+        uses this exact shape. This allows clients to write a single error-handling
+        interceptor without switch-casing on different error body formats.
+      required:
+        - status
+        - error
+        - message
+        - path
+      properties:
+        status:
+          type: integer
+          description: HTTP status code (mirrored in the body for client convenience)
+          example: 400
+        error:
+          type: string
+          description: |
+            Short machine-readable error code in SCREAMING_SNAKE_CASE.
+            Clients can switch on this without parsing the message string.
+          enum:
+            - BAD_REQUEST
+            - NOT_FOUND
+            - CONFLICT
+            - SERVICE_UNAVAILABLE
+            - INTERNAL_SERVER_ERROR
+          example: "BAD_REQUEST"
+        message:
+          type: string
+          description: Human-readable description of what went wrong
+          example: "Embedding dimension mismatch: expected 768, got 512"
+        path:
+          type: string
+          description: The request path that produced this error
+          example: "/vectors"
+        timestamp:
+          type: string
+          format: date-time
+          description: ISO-8601 timestamp of when the error occurred
+          example: "2026-07-02T16:58:31+05:30"
+
+# ============================================================
+# TAG DESCRIPTIONS
+# ============================================================
+tags:
+  - name: Vectors
+    description: Operations for inserting and deleting vectors
+  - name: Search
+    description: Similarity search operations
+  - name: Operations
+    description: Health checks and operational statistics

@@ -1,0 +1,206 @@
+syntax = "proto3";
+
+// ============================================================
+// VectorForge gRPC Service Definition
+// ============================================================
+// Why proto3 and not proto2?
+//   proto3 is the current standard. It removes required fields
+//   (which caused painful versioning breaks in proto2) and
+//   generates cleaner Java code. The trade-off is that you can
+//   no longer distinguish "field absent" from "field = zero value"
+//   in scalar fields — we handle this with wrapper types (google.protobuf.Int32Value)
+//   for the optional overSampleFactor.
+//
+// Field naming: proto uses snake_case per the official style guide,
+// which the Java code generator maps to camelCase getters automatically.
+// This keeps proto idiomatic AND the generated Java idiomatic.
+// ============================================================
+
+package vectorforge.v1;
+
+// Java package for generated classes
+option java_package = "com.vectorforge.api.grpc";
+option java_outer_classname = "VectorForgeProto";
+option java_multiple_files = true;
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/wrappers.proto";
+// google.protobuf.Struct is used for metadata (arbitrary JSON object)
+// google.protobuf.Int32Value is used for optional int (overSampleFactor)
+// Why not just use int32 with 0 as "absent"?
+//   overSampleFactor=0 is invalid (must be ≥1). But proto3 zero-value
+//   is indistinguishable from "not set" for primitive int32. A wrapper
+//   type correctly signals absence. Alternatively, we could use oneof —
+//   but the wrapper type is cleaner for a single optional field.
+
+// ============================================================
+// SERVICE DEFINITION
+// ============================================================
+service VectorForgeService {
+
+  // Insert a vector — mirrors POST /vectors
+  // Why not client streaming for bulk insert?
+  //   Bulk insert is out of scope for this pass. Adding it later
+  //   would be a new RPC (e.g., InsertBatch or BulkInsert stream)
+  //   without breaking existing unary Insert clients.
+  rpc Insert (InsertRequest) returns (InsertResponse);
+
+  // Search — mirrors POST /search
+  // Why server streaming for search?
+  //   For large k values, streaming results back as they are found
+  //   reduces time-to-first-result. But for simplicity in this pass,
+  //   we use unary. A future SearchStream RPC could return results
+  //   progressively without changing the unary Search contract.
+  rpc Search (SearchRequest) returns (SearchResponse);
+
+  // Delete — mirrors DELETE /vectors/{id}
+  rpc Delete (DeleteRequest) returns (DeleteResponse);
+
+  // Health — mirrors GET /health
+  rpc Health (HealthRequest) returns (HealthResponse);
+
+  // Stats — mirrors GET /stats
+  rpc Stats (StatsRequest) returns (StatsResponse);
+}
+
+// ============================================================
+// REQUEST MESSAGES
+// ============================================================
+
+// Mirrors POST /vectors body
+message InsertRequest {
+  // Unique identifier for the vector. Must be non-empty.
+  string id = 1;
+
+  // The embedding vector as repeated float32.
+  // Why repeated float instead of bytes?
+  //   bytes would require the client to manually encode floats to IEEE 754 little-endian.
+  //   repeated float is natively understood by proto and generated clients — no custom encoding.
+  //   The trade-off: repeated float has per-element varint overhead in proto encoding vs.
+  //   raw bytes. For high-volume use, a custom bytes-based encoding would be faster,
+  //   but premature optimization here.
+  repeated float embedding = 2;
+
+  // Arbitrary key-value metadata.
+  // google.protobuf.Struct maps to a JSON object — supports nested values.
+  // The alternative (map<string, string>) would limit metadata values to strings only,
+  // which would break callers that store numeric or boolean metadata values.
+  google.protobuf.Struct metadata = 3;
+}
+
+// Mirrors POST /search body
+message SearchRequest {
+  repeated float embedding = 1;
+
+  // Number of nearest neighbors to return. Must be ≥ 1.
+  int32 k = 2;
+
+  // Optional metadata equality filters.
+  // Absent Struct (null) means no filtering — same semantics as the REST API.
+  google.protobuf.Struct filters = 3;
+
+  // Optional per-query overSampleFactor.
+  // Uses Int32Value wrapper so we can distinguish "client provided 0" (invalid)
+  // from "client did not set this field" (use index default).
+  // ASSUMPTION: If null/absent, the server calls the 3-arg search() overload.
+  //             If set, the server calls the 4-arg overload.
+  google.protobuf.Int32Value over_sample_factor = 4;
+}
+
+// Mirrors DELETE /vectors/{id}
+message DeleteRequest {
+  string id = 1;
+}
+
+// Empty request for health and stats (no parameters needed)
+message HealthRequest {}
+message StatsRequest {}
+
+// ============================================================
+// RESPONSE MESSAGES
+// ============================================================
+
+message InsertResponse {
+  // Echoed back ID for confirmation
+  string id = 1;
+  string message = 2;
+}
+
+message SearchResponse {
+  repeated SearchResultItem results = 1;
+
+  // Search execution time in milliseconds (for observability)
+  double query_time_ms = 2;
+
+  // Total number of results returned
+  int32 total_results = 3;
+}
+
+// A single search result item — mirrors SearchResult in the core engine
+message SearchResultItem {
+  string id = 1;
+
+  // Cosine similarity score [0.0, 1.0]. Higher = more similar.
+  // Sourced from SearchResult.score() in vectorforge-core.
+  float score = 2;
+
+  // Metadata associated with this vector at insert time
+  google.protobuf.Struct metadata = 3;
+}
+
+message DeleteResponse {
+  // Mirrors 204 No Content — but gRPC always needs a response message.
+  // Why not use google.protobuf.Empty?
+  //   Using a concrete DeleteResponse allows us to add fields later
+  //   (e.g., a confirmation message, a timestamp) without a breaking change.
+  //   google.protobuf.Empty is forever empty — no extensibility.
+  string message = 1;
+}
+
+// Mirrors GET /health response
+message HealthResponse {
+  // Status enum — mirrors the REST HealthResponse.status enum values
+  enum Status {
+    UNKNOWN = 0;  // proto3 requires a zero-value default
+    UP = 1;
+    STARTING = 2;
+    DEGRADED = 3;
+  }
+  Status status = 1;
+  string version = 2;
+  int64 uptime_seconds = 3;
+}
+
+// Mirrors GET /stats response
+message StatsResponse {
+  // Number of live (non-deleted) vectors — from VectorIndex.size()
+  int32 vector_count = 1;
+
+  // Number of HNSW graph layers
+  // ASSUMPTION: Populated via cast to implementation class or future interface extension.
+  int32 layer_count = 2;
+
+  // Memory estimate in bytes — computed in API layer
+  int64 memory_estimate_bytes = 3;
+
+  // Configured dimensionality of the index
+  int32 index_dimensions = 4;
+}
+
+// ============================================================
+// ERROR HANDLING in gRPC
+// ============================================================
+// gRPC uses Status codes + rich error details (google.rpc.Status).
+// The mapping from REST HTTP codes to gRPC status codes is:
+//
+//   400 BAD_REQUEST           → Status.INVALID_ARGUMENT
+//   404 NOT_FOUND             → Status.NOT_FOUND
+//   409 CONFLICT              → Status.ALREADY_EXISTS
+//   503 SERVICE_UNAVAILABLE   → Status.UNAVAILABLE
+//   500 INTERNAL_SERVER_ERROR → Status.INTERNAL
+//
+// Error details are attached as google.rpc.BadRequest or google.rpc.Status
+// trailers in the gRPC response. This allows clients to distinguish
+// "invalid embedding dimension" from "NaN value" without parsing message strings.
+// The gRPC exception handler (GrpcExceptionHandler.java) handles this mapping.
+// ============================================================

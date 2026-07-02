@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <!--
+        Root multi-module Maven build.
+        Why a multi-module build?
+        - vectorforge-core is a plain library JAR (no Spring runtime).
+        - vectorforge-api is a Spring Boot executable.
+        - Keeping them separate means vectorforge-core can be used in
+          non-Spring environments without pulling in the entire Spring Boot classpath.
+        - The parent POM here only manages versions and module declarations —
+          it does NOT inherit from spring-boot-starter-parent itself.
+          Each child declares its own parent.
+    -->
+    <groupId>com.vectorforge</groupId>
+    <artifactId>vectorforge-parent</artifactId>
+    <version>0.1.0-SNAPSHOT</version>
+    <packaging>pom</packaging>
+
+    <name>VectorForge Parent</name>
+    <description>Multi-module parent POM for VectorForge Vector Database</description>
+
+    <modules>
+        <module>vectorforge-core</module>
+        <module>vectorforge-api</module>
+    </modules>
+
+    <properties>
+        <java.version>21</java.version>
+        <maven.compiler.source>21</maven.compiler.source>
+        <maven.compiler.target>21</maven.compiler.target>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    </properties>
+</project>

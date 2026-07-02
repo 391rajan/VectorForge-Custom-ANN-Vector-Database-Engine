@@ -1,0 +1,196 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <!--
+        This module IS a Spring Boot application — it inherits spring-boot-starter-parent
+        for dependency management and the spring-boot-maven-plugin for executable JAR packaging.
+    -->
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>3.3.5</version>
+        <relativePath/>
+    </parent>
+
+    <groupId>com.vectorforge</groupId>
+    <artifactId>vectorforge-api</artifactId>
+    <version>0.1.0-SNAPSHOT</version>
+    <packaging>jar</packaging>
+
+    <name>VectorForge API</name>
+    <description>
+        Spring Boot REST + gRPC API layer for the VectorForge vector database.
+        Wires HTTP/gRPC endpoints to the VectorIndex core engine interface.
+    </description>
+
+    <properties>
+        <java.version>21</java.version>
+        <grpc.version>1.68.1</grpc.version>
+        <protobuf.version>4.28.3</protobuf.version>
+        <!-- grpc-spring-boot-starter wires gRPC server lifecycle into Spring Boot -->
+        <grpc-spring-boot.version>3.1.0.RELEASE</grpc-spring-boot.version>
+    </properties>
+
+    <dependencies>
+
+        <!-- ===================== CORE ENGINE ===================== -->
+        <!--
+            The vectorforge-core library JAR. This is the ONLY place
+            we import it. All controller code talks to VectorIndex (the interface),
+            never to HnswIndex (the implementation) directly.
+            
+            If Agent A (core engine developer) changes the VectorIndex interface
+            signature (e.g., adds a parameter to insert()), only this dependency
+            version bump + the controller methods calling insert() would need to change.
+            The proto file and OpenAPI spec would NOT automatically need updates
+            unless the semantic meaning of the API changed too.
+        -->
+        <dependency>
+            <groupId>com.vectorforge</groupId>
+            <artifactId>vectorforge-core</artifactId>
+            <version>0.1.0-SNAPSHOT</version>
+        </dependency>
+
+        <!-- ===================== SPRING BOOT WEB ===================== -->
+        <!--
+            spring-boot-starter-web brings in:
+            - Spring MVC for @RestController
+            - Embedded Tomcat
+            - Jackson for JSON serialization (with camelCase as the default)
+            - spring-boot-autoconfigure
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+        </dependency>
+
+        <!-- Validation annotations (@NotNull, @Size, etc.) for request DTOs -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-validation</artifactId>
+        </dependency>
+
+        <!-- ===================== gRPC ===================== -->
+        <!--
+            grpc-spring-boot-starter auto-configures a gRPC server on port 9090
+            (configurable via grpc.server.port in application.yaml).
+            It manages lifecycle — starts with Spring context, shuts down cleanly.
+            Why this starter over raw grpc-netty-shaded?
+            This starter integrates gRPC server lifecycle with Spring Boot's
+            ApplicationContext — meaning @GrpcService beans are auto-discovered,
+            and the server starts/stops with the Spring lifecycle. Without the starter
+            you'd need to manage GrpcServer.start()/awaitTermination() manually.
+        -->
+        <dependency>
+            <groupId>net.devh</groupId>
+            <artifactId>grpc-server-spring-boot-starter</artifactId>
+            <version>${grpc-spring-boot.version}</version>
+        </dependency>
+
+        <!-- Protobuf well-known types (Struct, Int32Value, etc.) used in the .proto -->
+        <dependency>
+            <groupId>com.google.protobuf</groupId>
+            <artifactId>protobuf-java</artifactId>
+            <version>${protobuf.version}</version>
+        </dependency>
+
+        <!-- ===================== ACTUATOR ===================== -->
+        <!--
+            Spring Boot Actuator exposes /actuator/health, /actuator/info, etc.
+            We disable the default actuator health endpoint to avoid confusion
+            with our custom /health endpoint (configured in application.yaml).
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+
+        <!-- ===================== TEST ===================== -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <!-- MockMvc-based REST controller integration tests -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-test-autoconfigure</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+    </dependencies>
+
+    <build>
+        <plugins>
+
+            <!-- Spring Boot executable JAR packaging -->
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+
+            <!-- Java compiler (Java 21) -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <configuration>
+                    <source>21</source>
+                    <target>21</target>
+                    <compilerArgs>
+                        <arg>--enable-preview</arg>
+                    </compilerArgs>
+                </configuration>
+            </plugin>
+
+            <!--
+                Protobuf Maven plugin — compiles .proto files into Java classes.
+                This runs during the generate-sources phase, BEFORE compilation.
+                The generated classes end up in target/generated-sources/protobuf/java/
+                and are automatically added to the compile classpath.
+                
+                Why do we need this?
+                The .proto file defines our gRPC service. The plugin runs protoc
+                (the protobuf compiler) + the grpc-java plugin to generate:
+                - Message classes (InsertRequest, SearchResponse, etc.)
+                - A service base class (VectorForgeServiceGrpc.VectorForgeServiceImplBase)
+                  that our GrpcVectorService extends.
+            -->
+            <plugin>
+                <groupId>com.github.os72</groupId>
+                <artifactId>protoc-jar-maven-plugin</artifactId>
+                <version>3.11.4</version>
+                <executions>
+                    <execution>
+                        <phase>generate-sources</phase>
+                        <goals>
+                            <goal>run</goal>
+                        </goals>
+                        <configuration>
+                            <protocVersion>${protobuf.version}</protocVersion>
+                            <includeStdTypes>true</includeStdTypes>
+                            <inputDirectories>
+                                <include>src/main/proto</include>
+                            </inputDirectories>
+                            <outputTargets>
+                                <outputTarget>
+                                    <type>java</type>
+                                    <outputDirectory>target/generated-sources/protobuf/java</outputDirectory>
+                                </outputTarget>
+                                <outputTarget>
+                                    <type>grpc-java</type>
+                                    <pluginArtifact>io.grpc:protoc-gen-grpc-java:${grpc.version}:exe:${os.detected.classifier}</pluginArtifact>
+                                    <outputDirectory>target/generated-sources/protobuf/grpc-java</outputDirectory>
+                                </outputTarget>
+                            </outputTargets>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+        </plugins>
+    </build>
+</project>
