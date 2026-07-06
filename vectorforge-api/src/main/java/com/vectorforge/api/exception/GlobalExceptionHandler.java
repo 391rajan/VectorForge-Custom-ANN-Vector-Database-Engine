@@ -3,6 +3,7 @@ package com.vectorforge.api.exception;
 import com.vectorforge.api.dto.ApiError;
 import com.vectorforge.api.validation.EmbeddingValidator.EmbeddingValidationException;
 import com.vectorforge.core.DuplicateIdException;
+import com.vectorforge.core.VectorNotFoundException;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;

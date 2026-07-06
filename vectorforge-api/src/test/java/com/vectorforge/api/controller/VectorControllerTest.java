@@ -7,6 +7,7 @@ import com.vectorforge.api.dto.InsertRequest;
 import com.vectorforge.api.dto.SearchRequest;
 import com.vectorforge.api.exception.GlobalExceptionHandler;
 import com.vectorforge.api.validation.EmbeddingValidator;
+import com.vectorforge.core.DuplicateIdException;
 import com.vectorforge.core.SearchResult;
 import com.vectorforge.core.VectorIndex;
 import org.junit.jupiter.api.BeforeEach;
@@ -152,7 +153,9 @@ class VectorControllerTest {
         @Test
         @DisplayName("returns 409 when ID already exists in index")
         void insertDuplicateId() throws Exception {
-            doThrow(new IllegalArgumentException("vector already exists: vec-dup"))
+            // DuplicateIdException (from vectorforge-core) is now thrown directly
+            // by HnswGraph.insert() and propagates to GlobalExceptionHandler → 409.
+            doThrow(new DuplicateIdException("vec-dup"))
                     .when(vectorIndex).insert(anyString(), any(float[].class), anyMap());
 
             var body = new InsertRequest("vec-dup", new float[]{0.1f, 0.2f, 0.3f, 0.4f}, null);

@@ -76,14 +76,14 @@ public interface VectorIndex extends AutoCloseable {
     }
 
     /**
-     * Marks a vector as deleted.
+     * Removes a vector from the index.
      *
-     * <p>The vector is tombstoned (still occupies space, still traversed during search for
-     * graph connectivity, but excluded from search results). Actual removal happens during
-     * snapshot compaction.</p>
+     * <p>If the implementation supports it, this may be a soft-delete (tombstoning)
+     * until the next compaction.</p>
      *
-     * @param id the identifier of the vector to delete
-     * @throws IllegalArgumentException if id is null or not found
+     * @param id the unique identifier of the vector to remove
+     * @throws VectorNotFoundException if the vector id does not exist
+     * @throws IllegalArgumentException if id is null or empty
      */
     void delete(String id);
 

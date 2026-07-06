@@ -2,12 +2,14 @@ package com.vectorforge.api.config;
 
 import com.vectorforge.core.VectorIndex;
 import com.vectorforge.core.VectorIndexConfig;
+import com.vectorforge.distance.CosineDistance;
 import com.vectorforge.hnsw.HnswIndex;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Primary;
 
 import java.nio.file.Path;
 
@@ -54,40 +56,57 @@ public class VectorForgeConfig {
     private static final Logger log = LoggerFactory.getLogger(VectorForgeConfig.class);
 
     /**
-     * Creates and registers the VectorIndex as a Spring singleton bean.
+     * Creates the {@link HnswIndex} singleton and registers it as a Spring bean under
+     * the concrete type. This is the canonical instance — both beans below share it.
      *
-     * <p>ASSUMPTION: The HnswIndex class exists in the com.vectorforge.hnsw package
-     * and has a constructor that takes {@code VectorIndexConfig}. If Agent A changes
-     * the HnswIndex constructor signature, this method needs updating.</p>
-     *
-     * <p>The bean is declared to return {@code VectorIndex} (the interface), not
-     * {@code HnswIndex} (the implementation). This enforces that Spring injects
-     * the interface type everywhere, not the concrete class.</p>
+     * <h2>Why expose two beans for the same object?</h2>
+     * <ul>
+     *   <li>{@code hnswIndex()} → typed as {@code HnswIndex} — for consumers that need
+     *       implementation-specific methods: {@link OperationsController} and
+     *       {@link com.vectorforge.api.grpc.GrpcVectorService} call
+     *       {@code HnswIndex.getStats()} which is NOT on the {@code VectorIndex} interface.
+     *       Agent A explicitly documented this: "API layer should use HnswIndex directly".</li>
+     *   <li>{@code vectorIndex()} → typed as {@code VectorIndex} — for functional consumers
+     *       ({@link com.vectorforge.api.controller.VectorController}) that must remain
+     *       decoupled from the implementation so a swap to a different index type only
+     *       requires changing this config class, not the controllers.</li>
+     * </ul>
+     * Both beans point to the same underlying object — Spring creates it once here.
      *
      * @param properties bound from vectorforge.index.* in application.yaml
-     * @param readiness  the readiness state tracker — set to STARTING during WAL replay
-     * @return the configured VectorIndex instance
+     * @param readiness  readiness state tracker — set to UP after construction completes
+     * @return the fully initialised HnswIndex instance
      */
     @Bean
-    public VectorIndex vectorIndex(VectorIndexProperties properties, IndexReadinessState readiness) {
+    public HnswIndex hnswIndex(VectorIndexProperties properties, IndexReadinessState readiness) {
         VectorIndexConfig config = buildConfig(properties);
-        log.info("Initializing VectorIndex: dimensions={}, m={}, efConstruction={}, storagePath={}",
+        log.info("Initializing HnswIndex: dimensions={}, m={}, efConstruction={}, storagePath={}",
                 config.dimensions(), config.m(), config.efConstruction(),
                 config.storagePath() == null ? "in-memory" : config.storagePath());
 
-        // ASSUMPTION: HnswIndex exists and its constructor accepts VectorIndexConfig.
-        // If the class is named differently, update the import and instantiation here.
-        // All other code in this module is decoupled from this assumption.
         HnswIndex index = new HnswIndex(config);
 
-        // ASSUMPTION: HnswIndex does WAL replay synchronously in its constructor.
-        // If it does replay asynchronously (returns before replay is done), we would need
-        // to call a separate index.awaitReady() method and set state to UP only then.
-        // For now: constructor returns → replay done → safe to serve.
+        // WAL replay happens synchronously inside the HnswIndex constructor.
+        // Once the constructor returns the index is fully ready to serve.
         readiness.markReady();
-        log.info("VectorIndex ready. WAL replay complete.");
+        log.info("HnswIndex ready. WAL replay complete.");
 
         return index;
+    }
+
+    /**
+     * Exposes the same {@link HnswIndex} instance as a {@link VectorIndex} bean.
+     *
+     * <p>{@code @Primary} ensures that when Spring sees an injection point typed as
+     * {@code VectorIndex} it uses this bean (the HnswIndex) rather than complaining
+     * about ambiguity. Injection points typed as {@code HnswIndex} receive the concrete
+     * bean directly from {@link #hnswIndex}.</p>
+     */
+    @Bean
+    @Primary
+    public VectorIndex vectorIndex(HnswIndex hnswIndex) {
+        // The same object, just exposed under the interface type.
+        return hnswIndex;
     }
 
     private VectorIndexConfig buildConfig(VectorIndexProperties props) {

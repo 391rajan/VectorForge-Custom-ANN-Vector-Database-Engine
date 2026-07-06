@@ -1,17 +1,16 @@
 package com.vectorforge.api.grpc;
 
-import com.google.protobuf.Int32Value;
 import com.google.protobuf.Struct;
 import com.google.protobuf.Value;
 import com.vectorforge.api.config.IndexReadinessState;
-import com.vectorforge.api.config.VectorIndexProperties;
-import com.vectorforge.api.dto.HealthResponse;
-import com.vectorforge.api.exception.DuplicateVectorException;
-import com.vectorforge.api.exception.VectorNotFoundException;
 import com.vectorforge.api.validation.EmbeddingValidator;
 import com.vectorforge.api.validation.EmbeddingValidator.EmbeddingValidationException;
+import com.vectorforge.core.DuplicateIdException;
+import com.vectorforge.core.IndexStats;
 import com.vectorforge.core.SearchResult;
 import com.vectorforge.core.VectorIndex;
+import com.vectorforge.core.VectorNotFoundException;
+import com.vectorforge.hnsw.HnswIndex;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import net.devh.boot.grpc.server.service.GrpcService;
@@ -44,8 +43,8 @@ import java.util.Map;
  * <pre>
  *   EmbeddingValidationException → Status.INVALID_ARGUMENT (= HTTP 400)
  *   IllegalArgumentException     → Status.INVALID_ARGUMENT (= HTTP 400)
+ *   DuplicateIdException         → Status.ALREADY_EXISTS   (= HTTP 409, caught by type — no message sniffing)
  *   VectorNotFoundException      → Status.NOT_FOUND        (= HTTP 404)
- *   DuplicateVectorException     → Status.ALREADY_EXISTS   (= HTTP 409)
  *   IndexNotReady                → Status.UNAVAILABLE      (= HTTP 503)
  *   Unexpected Exception         → Status.INTERNAL         (= HTTP 500)
  * </pre>
@@ -56,10 +55,8 @@ import java.util.Map;
  *   <li>VectorIndex.insert(String, float[], Map) — in Insert() RPC handler</li>
  *   <li>VectorIndex.search(float[], int, Map) / search(float[], int, Map, int) — in Search()</li>
  *   <li>VectorIndex.delete(String) — in Delete()</li>
- *   <li>VectorIndex.size() — in Stats()</li>
+ *   <li>HnswIndex.getStats() — in Stats() (not on VectorIndex interface; injected as HnswIndex)</li>
  * </ul>
- * Any change to the VectorIndex interface requires updating both VectorController
- * AND this class — they are the two API entry points into the core engine.
  *
  * <h2>Protobuf ↔ Java type conversions</h2>
  * The tricky conversions are:
@@ -76,18 +73,23 @@ public class GrpcVectorService extends VectorForgeServiceGrpc.VectorForgeService
     private static final Logger log = LoggerFactory.getLogger(GrpcVectorService.class);
 
     private final VectorIndex index;
+    private final HnswIndex hnswIndex;
     private final EmbeddingValidator validator;
     private final IndexReadinessState readiness;
-    private final VectorIndexProperties properties;
 
+    /**
+     * @param index     injected as {@code VectorIndex} for insert/search/delete
+     * @param hnswIndex injected as {@code HnswIndex} for stats — {@code getStats()} is
+     *                  not on the interface (Agent A documented HnswIndex as the direct consumer)
+     */
     public GrpcVectorService(VectorIndex index,
+                             HnswIndex hnswIndex,
                              EmbeddingValidator validator,
-                             IndexReadinessState readiness,
-                             VectorIndexProperties properties) {
+                             IndexReadinessState readiness) {
         this.index = index;
+        this.hnswIndex = hnswIndex;
         this.validator = validator;
         this.readiness = readiness;
-        this.properties = properties;
     }
 
     // =====================================================================
@@ -134,19 +136,22 @@ public class GrpcVectorService extends VectorForgeServiceGrpc.VectorForgeService
         // ---- Core engine call ----
         // VectorIndex.insert(String, float[], Map)
         // Sourced from: vectorforge-core VectorIndex.java line 42
+        //
+        // DuplicateIdException (extends IllegalArgumentException) is thrown by HnswGraph.insert()
+        // line 131 when the ID already exists. We catch it by TYPE — no message sniffing.
+        // Other IllegalArgumentExceptions (null id, dimension mismatch) → INVALID_ARGUMENT.
         try {
             index.insert(request.getId(), embedding, metadata);
+        } catch (DuplicateIdException ex) {
+            // Caught specifically — maps to gRPC ALREADY_EXISTS (= HTTP 409)
+            responseObserver.onError(Status.ALREADY_EXISTS
+                    .withDescription(ex.getMessage())
+                    .asRuntimeException());
+            return;
         } catch (IllegalArgumentException ex) {
-            String msg = ex.getMessage() != null ? ex.getMessage() : "";
-            if (msg.toLowerCase().contains("already exists")) {
-                responseObserver.onError(Status.ALREADY_EXISTS
-                        .withDescription("Vector with id '" + request.getId() + "' already exists")
-                        .asRuntimeException());
-            } else {
-                responseObserver.onError(Status.INVALID_ARGUMENT
-                        .withDescription(msg)
-                        .asRuntimeException());
-            }
+            responseObserver.onError(Status.INVALID_ARGUMENT
+                    .withDescription(ex.getMessage())
+                    .asRuntimeException());
             return;
         } catch (Exception ex) {
             log.error("Unexpected error during gRPC Insert id={}", request.getId(), ex);
@@ -280,21 +285,20 @@ public class GrpcVectorService extends VectorForgeServiceGrpc.VectorForgeService
         }
 
         // ---- Core engine call ----
-        // VectorIndex.delete(String)
-        // Sourced from: vectorforge-core VectorIndex.java line 88
+        // VectorIndex.delete(String) — HnswIndex.java line 149
+        // VectorNotFoundException → NOT_FOUND
+        // "id must not be null or empty"  → INVALID_ARGUMENT
         try {
             index.delete(request.getId());
+        } catch (VectorNotFoundException ex) {
+            responseObserver.onError(Status.NOT_FOUND
+                    .withDescription("Vector with id '" + request.getId() + "' not found")
+                    .asRuntimeException());
+            return;
         } catch (IllegalArgumentException ex) {
-            String msg = ex.getMessage() != null ? ex.getMessage().toLowerCase() : "";
-            if (msg.contains("not found") || msg.contains("does not exist")) {
-                responseObserver.onError(Status.NOT_FOUND
-                        .withDescription("Vector with id '" + request.getId() + "' not found")
-                        .asRuntimeException());
-            } else {
-                responseObserver.onError(Status.INVALID_ARGUMENT
-                        .withDescription(ex.getMessage())
-                        .asRuntimeException());
-            }
+            responseObserver.onError(Status.INVALID_ARGUMENT
+                    .withDescription(ex.getMessage())
+                    .asRuntimeException());
             return;
         } catch (Exception ex) {
             log.error("Unexpected error during gRPC Delete id={}", request.getId(), ex);
@@ -344,29 +348,22 @@ public class GrpcVectorService extends VectorForgeServiceGrpc.VectorForgeService
             return;
         }
 
-        int vectorCount = index.size();
-        int dimensions = properties.dimensions();
-        int mMax0 = properties.mMax0();
+        // ---- Call HnswIndex.getStats() directly ----
+        // File: vectorforge-core/.../hnsw/HnswIndex.java  line 190
+        // Returns IndexStats with totalVectors, liveVectors, deletedVectors,
+        //         dimensions, maxLayer, layerCount, m, efConstruction, efSearch
+        IndexStats stats = hnswIndex.getStats();
 
-        long vectorDataBytes = (long) vectorCount * dimensions * Float.BYTES;
-        long graphOverheadBytes = (long) vectorCount * mMax0 * 2L * Long.BYTES;
+        int mMax0 = hnswIndex.getConfig().mMax0();
+        long vectorDataBytes    = (long) stats.totalVectors() * stats.dimensions() * Float.BYTES;
+        long graphOverheadBytes = (long) stats.totalVectors() * mMax0 * 2L * Long.BYTES;
         long memEstimate = vectorDataBytes + graphOverheadBytes;
 
-        // layerCount: same cast-to-HnswIndex approach as REST OperationsController
-        int layerCount = -1;
-        if (index instanceof com.vectorforge.hnsw.HnswIndex hnswIndex) {
-            try {
-                layerCount = hnswIndex.getLayerCount();
-            } catch (Exception ignored) {
-                layerCount = -1;
-            }
-        }
-
         responseObserver.onNext(StatsResponse.newBuilder()
-                .setVectorCount(vectorCount)
-                .setLayerCount(layerCount)
+                .setVectorCount(stats.liveVectors())
+                .setLayerCount(stats.layerCount())
                 .setMemoryEstimateBytes(memEstimate)
-                .setIndexDimensions(dimensions)
+                .setIndexDimensions(stats.dimensions())
                 .build());
         responseObserver.onCompleted();
     }

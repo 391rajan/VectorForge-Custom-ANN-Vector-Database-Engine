@@ -1,11 +1,10 @@
 package com.vectorforge.api.controller;
 
 import com.vectorforge.api.config.IndexReadinessState;
-import com.vectorforge.api.config.VectorIndexProperties;
 import com.vectorforge.api.dto.HealthResponse;
 import com.vectorforge.api.dto.StatsResponse;
 import com.vectorforge.api.exception.IndexNotReadyException;
-import com.vectorforge.core.VectorIndex;
+import com.vectorforge.core.IndexStats;
 import com.vectorforge.hnsw.HnswIndex;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -32,16 +31,18 @@ public class OperationsController {
 
     private static final Logger log = LoggerFactory.getLogger(OperationsController.class);
 
-    private final VectorIndex index;
+    private final HnswIndex hnswIndex;
     private final IndexReadinessState readiness;
-    private final VectorIndexProperties properties;
 
-    public OperationsController(VectorIndex index,
-                                IndexReadinessState readiness,
-                                VectorIndexProperties properties) {
-        this.index = index;
+    /**
+     * @param hnswIndex injected as {@code HnswIndex} (not the {@code VectorIndex} interface)
+     *                  because {@link HnswIndex#getStats()} is an implementation-specific method
+     *                  not present on the interface. Agent A's javadoc on {@code IndexStats}
+     *                  explicitly states: "API layer should use HnswIndex.getStats() directly".
+     */
+    public OperationsController(HnswIndex hnswIndex, IndexReadinessState readiness) {
+        this.hnswIndex = hnswIndex;
         this.readiness = readiness;
-        this.properties = properties;
     }
 
     // =====================================================================
@@ -75,26 +76,24 @@ public class OperationsController {
     /**
      * Returns operational statistics for the running index.
      *
-     * <h2>VectorIndex interface coupling</h2>
+     * <h2>HnswIndex.getStats() — the authoritative source</h2>
+     * We call {@link HnswIndex#getStats()} directly (Agent A documented this as the intended
+     * usage). The returned {@link IndexStats} record gives us:
      * <ul>
-     *   <li>{@code VectorIndex.size()} — line 93 of VectorIndex.java — returns live vector count.
-     *       If Agent A renames this to {@code count()} or {@code liveVectorCount()}, update here.</li>
-     *   <li>{@code layerCount} — ASSUMPTION: not in the VectorIndex interface. We attempt a cast
-     *       to HnswIndex. If cast succeeds, call getLayerCount(). Otherwise fallback to -1.
-     *       ASSUMPTION: HnswIndex has a public getLayerCount() method. If it doesn't, replace
-     *       with -1 and add a comment for Agent A to expose it.</li>
+     *   <li>{@code liveVectors}    → {@code StatsResponse.vectorCount} (non-deleted vectors only)</li>
+     *   <li>{@code layerCount}     → {@code StatsResponse.layerCount} (real value, not -1 fallback)</li>
+     *   <li>{@code dimensions}     → {@code StatsResponse.indexDimensions}</li>
+     *   <li>{@code totalVectors}   → used in memory estimate (includes tombstoned nodes still in graph)</li>
      * </ul>
      *
      * <h2>Memory estimate formula</h2>
+     * We base the estimate on {@code totalVectors} (not just live) because tombstoned nodes
+     * still occupy memory in the graph until the next compaction snapshot:
      * <pre>
-     *   vectorData     = vectorCount × dimensions × 4 bytes  (float32 per element)
-     *   graphOverhead  = vectorCount × mMax0 × 2 × 8 bytes   (two long refs per connection at layer 0)
-     *                    approximately: vectorCount × 32 × 16 = vectorCount × 512 bytes
-     *   memEstimate    = vectorData + graphOverhead
+     *   vectorData    = totalVectors × dimensions × 4 bytes (float32 per element)
+     *   graphOverhead = totalVectors × mMax0 × 2 × 8 bytes  (link refs at layer 0)
+     *   memEstimate   = vectorData + graphOverhead
      * </pre>
-     * This is a lower-bound estimate. JVM object headers (~16 bytes per object),
-     * ArrayList backing arrays, and ReentrantReadWriteLock objects add additional
-     * overhead not captured here.
      */
     @GetMapping(value = "/stats", produces = "application/json")
     public ResponseEntity<StatsResponse> stats() {
@@ -102,38 +101,28 @@ public class OperationsController {
             throw new IndexNotReadyException();
         }
 
-        // ---- vectorCount from VectorIndex.size() ----
-        // File:   vectorforge-core/src/main/java/com/vectorforge/core/VectorIndex.java  line 93
-        // Method: int size()
-        int vectorCount = index.size();
+        // ---- Call HnswIndex.getStats() ----
+        // File:   vectorforge-core/.../hnsw/HnswIndex.java  line 190
+        // Method: public IndexStats getStats()
+        // Returns: IndexStats record with totalVectors, liveVectors, deletedVectors,
+        //          dimensions, maxLayer, layerCount, m, efConstruction, efSearch
+        IndexStats stats = hnswIndex.getStats();
 
-        // ---- layerCount: not in interface, try cast to HnswIndex ----
-        // ASSUMPTION: This is the ONE place in the API module that casts to HnswIndex directly.
-        // All other code uses VectorIndex (the interface). This cast is isolated here so that
-        // if Agent A exposes layerCount() on the interface, only this block changes.
-        int layerCount = -1;
-        if (index instanceof HnswIndex hnswIndex) {
-            // ASSUMPTION: HnswIndex has getLayerCount(). If this method doesn't exist,
-            // compilation will fail — which is better than a silent wrong value.
-            // Fallback: remove this block and hardcode layerCount = -1.
-            try {
-                layerCount = hnswIndex.getLayerCount();
-            } catch (Exception e) {
-                log.warn("Could not retrieve layerCount from HnswIndex: {}", e.getMessage());
-                layerCount = -1;
-            }
-        }
-
-        // ---- Memory estimate ----
-        int dimensions = properties.dimensions();
-        int mMax0 = properties.mMax0();
-        long vectorDataBytes = (long) vectorCount * dimensions * Float.BYTES;  // Float.BYTES = 4
-        long graphOverheadBytes = (long) vectorCount * mMax0 * 2L * Long.BYTES; // refs in layer 0
+        // Memory estimate — based on total allocated nodes (tombstoned nodes still hold memory)
+        int mMax0 = hnswIndex.getConfig().mMax0();
+        long vectorDataBytes    = (long) stats.totalVectors() * stats.dimensions() * Float.BYTES;
+        long graphOverheadBytes = (long) stats.totalVectors() * mMax0 * 2L * Long.BYTES;
         long memEstimate = vectorDataBytes + graphOverheadBytes;
 
-        log.debug("GET /stats → count={}, layers={}, memEst={}MB",
-                vectorCount, layerCount, memEstimate / (1024 * 1024));
+        log.debug("GET /stats → live={}, deleted={}, layers={}, memEst={}MB",
+                stats.liveVectors(), stats.deletedVectors(), stats.layerCount(),
+                memEstimate / (1024 * 1024));
 
-        return ResponseEntity.ok(new StatsResponse(vectorCount, layerCount, memEstimate, dimensions));
+        return ResponseEntity.ok(new StatsResponse(
+                stats.liveVectors(),
+                stats.layerCount(),
+                memEstimate,
+                stats.dimensions()
+        ));
     }
 }

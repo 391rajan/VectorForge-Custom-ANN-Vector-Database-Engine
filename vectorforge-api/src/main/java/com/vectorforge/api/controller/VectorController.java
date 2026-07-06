@@ -228,15 +228,11 @@ public class VectorController {
      * A successful delete has nothing meaningful to return. 204 is the standard
      * HTTP idiom for "it worked, nothing to say". 200 would imply a body is coming.
      *
-     * <h2>How we distinguish 404 from 400 for IllegalArgumentException</h2>
-     * The {@code VectorIndex.delete()} contract says it throws {@code IllegalArgumentException}
-     * for both null ids AND missing ids. We inspect the exception message:
-     * <ul>
-     *   <li>"not found" → VectorNotFoundException → 404</li>
-     *   <li>anything else (null id etc.) → IllegalArgumentException propagates → 400</li>
-     * </ul>
-     * ASSUMPTION: This message-sniffing is fragile if Agent A changes the exception message.
-     * A cleaner solution is for Agent A to throw a typed exception for missing IDs.
+     *
+     * <h2>How we distinguish 404 from 400</h2>
+     * The {@code VectorIndex.delete()} contract throws {@code VectorNotFoundException}
+     * for missing ids (→ 404 in GlobalExceptionHandler), and {@code IllegalArgumentException}
+     * for null ids (→ 400 in GlobalExceptionHandler).
      *
      * @param id the vector ID from the path
      * @return 204 No Content on success
@@ -258,22 +254,9 @@ public class VectorController {
         // Method: void delete(String id)
         // Impl:   com.vectorforge.hnsw.HnswIndex
         //
-        // HnswIndex.delete() throws IllegalArgumentException in two cases:
-        //   "id must not be null or empty"   → 400 (caught above before reaching here)
-        //   "No vector found with id: <id>"  → 404 (we map to VectorNotFoundException below)
-        try {
-            index.delete(id);
-        } catch (IllegalArgumentException ex) {
-            // Match the exact message from HnswIndex.delete() line 157:
-            //   throw new IllegalArgumentException("No vector found with id: " + id)
-            // We check the prefix rather than the full message so the ID value doesn't affect matching.
-            String msg = ex.getMessage() != null ? ex.getMessage() : "";
-            if (msg.startsWith("No vector found with id:")) {
-                throw new VectorNotFoundException(id);
-            }
-            // Other argument problems → 400
-            throw ex;
-        }
+        // HnswIndex.delete() throws VectorNotFoundException (mapped to 404 in GlobalExceptionHandler)
+        // or IllegalArgumentException for null id (mapped to 400).
+        index.delete(id);
 
         log.info("Deleted vector id={}", id);
         return ResponseEntity.noContent().build();

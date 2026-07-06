@@ -4,6 +4,7 @@ import com.vectorforge.core.IndexStats;
 import com.vectorforge.core.SearchResult;
 import com.vectorforge.core.VectorIndex;
 import com.vectorforge.core.VectorIndexConfig;
+import com.vectorforge.core.VectorNotFoundException;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -41,31 +42,56 @@ public class HnswIndex implements VectorIndex {
 
     private final VectorIndexConfig config;
     private final HnswGraph graph;
+    private final com.vectorforge.storage.StorageManager storageManager;
     private volatile boolean closed = false;
 
     public HnswIndex(VectorIndexConfig config) {
         this.config = config;
-        this.graph = new HnswGraph(
-                config.m(),
-                config.mMax(),
-                config.mMax0(),
-                config.efConstruction(),
-                config.distanceMetric()
-        );
-        log.info("HnswIndex created: dimensions={}, M={}, efConstruction={}, efSearch={}",
-                config.dimensions(), config.m(), config.efConstruction(), config.efSearch());
+        
+        if (config.storagePath() != null) {
+            try {
+                this.storageManager = new com.vectorforge.storage.StorageManager(
+                        config, com.vectorforge.storage.StorageManager.DEFAULT_SNAPSHOT_INTERVAL);
+                this.graph = this.storageManager.recover();
+            } catch (java.io.IOException e) {
+                throw new RuntimeException("Failed to initialize storage layer", e);
+            }
+        } else {
+            this.storageManager = null;
+            this.graph = new HnswGraph(
+                    config.m(),
+                    config.mMax(),
+                    config.mMax0(),
+                    config.efConstruction(),
+                    config.distanceMetric()
+            );
+        }
+        
+        log.info("HnswIndex created: dimensions={}, M={}, efConstruction={}, efSearch={}, storage={}",
+                config.dimensions(), config.m(), config.efConstruction(), config.efSearch(),
+                (storageManager != null ? "enabled" : "disabled"));
     }
 
     // ---- Package-private constructor for recovery (snapshot loading) ----
     HnswIndex(VectorIndexConfig config, HnswGraph graph) {
         this.config = config;
         this.graph = graph;
+        this.storageManager = null;
     }
 
     @Override
     public void insert(String id, float[] vector, Map<String, Object> metadata) {
         ensureOpen();
         validateInsert(id, vector);
+
+        // Phase 6: Write to WAL before mutating the in-memory graph
+        if (storageManager != null) {
+            try {
+                storageManager.logInsert(id, vector, metadata);
+            } catch (java.io.IOException e) {
+                throw new RuntimeException("Failed to write insert to WAL", e);
+            }
+        }
 
         // Assign a random layer using the HNSW exponential distribution
         int level = graph.randomLevel();
@@ -154,7 +180,16 @@ public class HnswIndex implements VectorIndex {
 
         HnswNode node = graph.getNode(id);
         if (node == null) {
-            throw new IllegalArgumentException("No vector found with id: " + id);
+            throw new VectorNotFoundException(id);
+        }
+
+        // Phase 6: Write to WAL before mutating the in-memory graph
+        if (storageManager != null) {
+            try {
+                storageManager.logDelete(id);
+            } catch (java.io.IOException e) {
+                throw new RuntimeException("Failed to write delete to WAL", e);
+            }
         }
 
         // Tombstone: mark as deleted, don't remove from graph.
@@ -174,8 +209,14 @@ public class HnswIndex implements VectorIndex {
         if (closed) return;
         closed = true;
         log.info("HnswIndex closed. Final size: {}", size());
-        // StorageManager integration will be added in Phase 6.
-        // For now, close is a no-op for in-memory-only indexes.
+        
+        if (storageManager != null) {
+            try {
+                storageManager.close();
+            } catch (java.io.IOException e) {
+                log.error("Error closing StorageManager", e);
+            }
+        }
     }
 
     // ======== Stats (for API layer's /stats endpoint) ========
